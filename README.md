@@ -1,13 +1,12 @@
 # 二维码闪显 (QrFlash)
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Android](https://img.shields.io/badge/Android-10%2B-brightgreen.svg)](https://developer.android.com)
+[![Kotlin](https://img.shields.io/badge/Kotlin-2.0-7F52FF.svg)](https://kotlinlang.org)
+
 把任意文本 / 链接秒变成二维码，并用**最高屏幕亮度 + 全屏纯白**展示，方便另一台设备直接扫。
 
 纯本地离线运行，**不需要联网、不申请任何权限**。
-
-<p align="center">
-  <img src="docs/screenshot-editor.png" width="260" alt="编辑界面" />
-  <img src="docs/screenshot-fullscreen.png" width="260" alt="全屏高亮展示" />
-</p>
 
 ## 功能
 
@@ -23,7 +22,7 @@
 
 | 编辑与预览 | 全屏高亮 |
 | --- | --- |
-| ![编辑界面](docs/screenshot-editor.png) | ![全屏展示](docs/screenshot-fullscreen.png) |
+| <img src="docs/screenshot-editor.png" width="300" alt="编辑界面" /> | <img src="docs/screenshot-fullscreen.png" width="300" alt="全屏高亮展示" /> |
 
 ## 安装
 
