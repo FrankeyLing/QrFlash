@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+      系统 Material 主题只作为壳，界面全部由 Compose 绘制。
+      窗口背景用白色：进入全屏二维码前不会出现深色闪屏，
+      对拍照扫码也更友好。
+    -->
+    <style name="Theme.QrFlash" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#FFFFFFFF</item>
+        <item name="android:statusBarColor">#FF0E1116</item>
+        <item name="android:navigationBarColor">#FF0E1116</item>
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+    </style>
+</resources>

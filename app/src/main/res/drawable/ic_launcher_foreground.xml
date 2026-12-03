@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  启动图标前景层：三个定位角 + 中间散落的点，抽象成二维码。
+  viewport 108x108，内容收在中心 72x72 安全区内。
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- 左上定位角 -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M30,30 h18 v5 h-13 v13 h-5 z" />
+    <!-- 右上定位角 -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M78,30 v18 h-5 v-13 h-13 v-5 z" />
+    <!-- 左下定位角 -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M30,78 v-18 h5 v13 h13 v5 z" />
+
+    <!-- 中间的二维码模块 -->
+    <path
+        android:fillColor="#FF4FC3F7"
+        android:pathData="M44,44 h10 v10 h-10 z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M58,44 h6 v6 h-6 z M44,58 h6 v6 h-6 z M58,58 h6 v6 h-6 z M66,66 h6 v6 h-6 z" />
+</vector>
