@@ -71,8 +71,9 @@ import kotlinx.coroutines.withContext
 /**
  * 主界面。
  *
- * 两态设计：
+ * 三种状态：
  *  - 编辑态：输入文本 → 实时预览二维码；
+ *  - 扫描态：相机实时识别 / 从相册选图识别，识别结果回填到编辑框；
  *  - 展示态：全屏纯白 + 最高亮度，把二维码铺到最大，给另一台设备扫。
  *
  * 之所以把“展示”单列成一屏：对着屏幕扫码时，屏幕上的其他元素都是干扰，
@@ -81,6 +82,7 @@ import kotlinx.coroutines.withContext
 @Composable
 fun QrScreen(viewModel: QrViewModel) {
     var showFullScreen by remember { mutableStateOf(false) }
+    var scanning by remember { mutableStateOf(false) }
     val qr = viewModel.qr
 
     // 文本变空或超长时，自动退出展示态（没东西可展示）。
@@ -96,9 +98,21 @@ fun QrScreen(viewModel: QrViewModel) {
         return
     }
 
+    if (scanning) {
+        ScanScreen(
+            onResult = { text ->
+                viewModel.updateText(text)
+                scanning = false
+            },
+            onClose = { scanning = false },
+        )
+        return
+    }
+
     EditorScreen(
         viewModel = viewModel,
         onShowFullScreen = { if (viewModel.qr != null) showFullScreen = true },
+        onScan = { scanning = true },
     )
 }
 
@@ -106,6 +120,7 @@ fun QrScreen(viewModel: QrViewModel) {
 private fun EditorScreen(
     viewModel: QrViewModel,
     onShowFullScreen: () -> Unit,
+    onScan: () -> Unit,
 ) {
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
@@ -119,14 +134,20 @@ private fun EditorScreen(
             .imePadding()
             .padding(horizontal = 20.dp, vertical = 16.dp),
     ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = "二维码闪显",
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onBackground,
+            )
+            Spacer(Modifier.weight(1f))
+            TextButton(onClick = onScan) {
+                Text("扫描", color = MaterialTheme.colorScheme.primary, fontSize = 15.sp)
+            }
+        }
         Text(
-            text = "二维码闪显",
-            style = MaterialTheme.typography.headlineSmall,
-            fontWeight = FontWeight.SemiBold,
-            color = MaterialTheme.colorScheme.onBackground,
-        )
-        Text(
-            text = "输入链接或任意文本，立刻生成二维码；点二维码全屏高亮给别的设备扫。",
+            text = "输入链接或任意文本，立刻生成二维码；也可以扫描别的二维码把内容取回来。",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(top = 4.dp),

@@ -12,8 +12,8 @@ android {
         applicationId = "com.frankey.qrflash"
         minSdk = 29          // Android 10
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
     }
 
     buildTypes {
@@ -72,6 +72,13 @@ dependencies {
 
     // 纯 Java 的二维码编码库：只用到编码功能，不需要摄像头/扫码 Activity。
     implementation("com.google.zxing:core:3.5.3")
+
+    // 扫码：CameraX 预览 + 逐帧解码。只用核心几个模块，不引 ML Kit。
+    val cameraX = "1.4.2"
+    implementation("androidx.camera:camera-core:$cameraX")
+    implementation("androidx.camera:camera-camera2:$cameraX")
+    implementation("androidx.camera:camera-lifecycle:$cameraX")
+    implementation("androidx.camera:camera-view:$cameraX")
 
     testImplementation("junit:junit:4.13.2")
     // 单元测试里做“生成 → 重新解码”的闭环校验。
