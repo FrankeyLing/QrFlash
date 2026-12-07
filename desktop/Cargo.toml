@@ -1,6 +1,6 @@
 [package]
 name = "qrflash-desktop"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2024"
 rust-version = "1.93"
 description = "QrFlash Desktop - offline QR code generator and reader"
@@ -28,3 +28,14 @@ uuid = { version = "1", features = ["v4", "serde"] }
 encoding_rs = "0.8"
 chrono = { version = "0.4", features = ["serde", "clock"] }
 webbrowser = "1"
+
+jpeg-decoder = "0.3"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+nokhwa = { version = "0.10.11", default-features = false, features = ["input-msmf"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nokhwa = { version = "0.10.11", default-features = false, features = ["input-v4l"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+nokhwa = { version = "0.10.11", default-features = false, features = ["input-avfoundation"] }

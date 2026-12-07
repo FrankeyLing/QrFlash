@@ -2,12 +2,13 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 use egui::{Color32, RichText};
 
+use crate::camera::{self, CameraEvent, CameraSession};
 use crate::clipboard::{self, PasteContent};
 use crate::decode::{self, DecodeResult};
 use crate::qr::{self, Ec, QrRender};
@@ -53,6 +54,50 @@ pub(crate) struct ScanState {
     pub recorded: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScanMode {
+    Camera,
+    Image,
+}
+
+pub(crate) struct CameraState {
+    pub entries: Vec<camera::CameraEntry>,
+    pub list_error: Option<String>,
+    pub enumerated: bool,
+    pub selected: usize,
+    pub session: Option<CameraSession>,
+    pub running: bool,
+    pub preview: Option<egui::TextureHandle>,
+    pub preview_size: (u32, u32),
+    pub info: Option<String>,
+    pub error: Option<String>,
+    pub frames: u64,
+    pub fps: f32,
+    fps_window: Instant,
+    fps_count: u32,
+}
+
+impl Default for CameraState {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            list_error: None,
+            enumerated: false,
+            selected: 0,
+            session: None,
+            running: false,
+            preview: None,
+            preview_size: (0, 0),
+            info: None,
+            error: None,
+            frames: 0,
+            fps: 0.0,
+            fps_window: Instant::now(),
+            fps_count: 0,
+        }
+    }
+}
+
 pub(crate) struct ExportState {
     pub only_selected: bool,
     pub password: String,
@@ -83,6 +128,8 @@ pub(crate) struct App {
     pub qr_texture: Option<egui::TextureHandle>,
     pub last_gen: Option<(String, Ec)>,
     pub scan: ScanState,
+    pub scan_mode: ScanMode,
+    pub camera: CameraState,
     pub selected: HashSet<String>,
     pub search: String,
     pub export: Option<ExportState>,
@@ -116,6 +163,8 @@ impl App {
             qr_texture: None,
             last_gen: None,
             scan: ScanState::default(),
+            scan_mode: ScanMode::Camera,
+            camera: CameraState::default(),
             selected: HashSet::new(),
             search: String::new(),
             export: None,
@@ -142,6 +191,167 @@ impl App {
             is_error: true,
             until: Instant::now() + Duration::from_secs(6),
         });
+    }
+
+    pub(crate) fn enumerate_cameras(&mut self) {
+        self.camera.enumerated = true;
+        match camera::list_cameras() {
+            Ok(entries) => {
+                self.camera.list_error = None;
+                self.camera.entries = entries;
+                let wanted = self.store.settings.camera.clone();
+                self.camera.selected = self
+                    .camera
+                    .entries
+                    .iter()
+                    .position(|e| e.name == wanted)
+                    .unwrap_or(0);
+            }
+            Err(e) => {
+                self.camera.entries.clear();
+                self.camera.list_error = Some(e);
+            }
+        }
+    }
+
+    pub(crate) fn refresh_cameras(&mut self) {
+        if self.camera.running {
+            return;
+        }
+        self.camera.enumerated = false;
+        self.enumerate_cameras();
+    }
+
+    pub(crate) fn start_camera(&mut self) {
+        let Some(entry) = self.camera.entries.get(self.camera.selected).cloned() else {
+            self.toast_err("没有可用摄像头，点「刷新」再试");
+            return;
+        };
+        self.stop_camera();
+        self.scan = ScanState::default();
+        self.scan_mode = ScanMode::Camera;
+        self.camera.session = Some(camera::start(entry.index));
+        self.camera.running = true;
+        self.camera.error = None;
+        self.camera.info = Some("正在打开摄像头…".to_string());
+        self.scan.started = Some(Instant::now());
+        self.camera.frames = 0;
+        self.camera.fps = 0.0;
+        self.camera.fps_window = Instant::now();
+        self.camera.fps_count = 0;
+        self.store.settings.camera = entry.name.clone();
+        self.store.save_settings();
+    }
+
+    pub(crate) fn stop_camera(&mut self) {
+        if let Some(session) = self.camera.session.take() {
+            session.stop();
+        }
+        self.camera.running = false;
+    }
+
+    fn poll_camera(&mut self, ctx: &egui::Context) {
+        let Some(session) = self.camera.session.take() else {
+            return;
+        };
+        let mut latest_preview: Option<(Vec<u8>, u32, u32)> = None;
+        let mut hit: Option<DecodeResult> = None;
+        let mut error: Option<String> = None;
+        let mut disconnected = false;
+
+        loop {
+            match session.rx.try_recv() {
+                Ok(CameraEvent::Opened {
+                    width,
+                    height,
+                    fps,
+                    format,
+                }) => {
+                    self.camera.info = Some(format!("{width}×{height} @{fps}fps · {format}"));
+                }
+                Ok(CameraEvent::Frame {
+                    rgb,
+                    width,
+                    height,
+                }) => {
+                    latest_preview = Some((rgb, width, height));
+                    self.camera.frames += 1;
+                    self.camera.fps_count += 1;
+                }
+                Ok(CameraEvent::Hit(result)) => {
+                    hit = Some(result);
+                }
+                Ok(CameraEvent::Error(e)) => {
+                    error = Some(e);
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+
+        if let Some((rgb, width, height)) = latest_preview {
+            let image = egui::ColorImage::from_rgb([width as usize, height as usize], &rgb);
+            if let Some(tex) = &mut self.camera.preview {
+                tex.set(image, egui::TextureOptions::LINEAR);
+            } else {
+                self.camera.preview = Some(ctx.load_texture(
+                    "camera-preview",
+                    image,
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
+            self.camera.preview_size = (width, height);
+        }
+        let elapsed = self.camera.fps_window.elapsed();
+        if elapsed >= Duration::from_millis(800) && self.camera.fps_count > 0 {
+            self.camera.fps = self.camera.fps_count as f32 / elapsed.as_secs_f32();
+            self.camera.fps_window = Instant::now();
+            self.camera.fps_count = 0;
+        }
+
+        let mut keep = true;
+        if let Some(hit) = hit {
+            let text = hit.text.clone();
+            let elapsed_ms = self
+                .scan
+                .started
+                .map(|s| s.elapsed().as_millis())
+                .unwrap_or(0);
+            let source = self
+                .camera
+                .entries
+                .get(self.camera.selected)
+                .map(|e| format!("摄像头 {}", e.name))
+                .unwrap_or_else(|| "摄像头".to_string());
+            self.scan = ScanState {
+                results: vec![hit],
+                source: source.clone(),
+                recorded: self.store.record(Direction::Decode, &text, &source),
+                elapsed_ms,
+                ..ScanState::default()
+            };
+            self.toast_ok("已从摄像头识别到二维码");
+            keep = false;
+        } else if let Some(e) = error {
+            self.camera.error = Some(e);
+            keep = false;
+        } else if disconnected && self.camera.running {
+            self.camera.error = Some("摄像头连接已断开".to_string());
+            keep = false;
+        }
+
+        if keep {
+            self.camera.session = Some(session);
+        } else {
+            self.camera.running = false;
+            // session 在这里 drop，stop 标志置位，采集/识别线程退出并释放摄像头。
+        }
+        if self.camera.running {
+            ctx.request_repaint_after(Duration::from_millis(20));
+        }
     }
 
     pub(crate) fn generate_now(&mut self, ctx: &egui::Context) {
@@ -249,6 +459,7 @@ impl App {
         source: String,
         name: Option<String>,
     ) {
+        self.stop_camera();
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         let source_for_thread = source.clone();
@@ -282,6 +493,8 @@ impl App {
     }
 
     pub(crate) fn decode_file(&mut self, ctx: &egui::Context, path: PathBuf, source_prefix: &str) {
+        self.stop_camera();
+        self.scan_mode = ScanMode::Image;
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -359,6 +572,7 @@ impl App {
                 height,
             }) => {
                 self.tab = Tab::Scan;
+                self.scan_mode = ScanMode::Image;
                 self.start_decode(
                     ctx,
                     DecodeInput::Rgba {
@@ -372,12 +586,14 @@ impl App {
             }
             Ok(PasteContent::ImageFile(path)) => {
                 self.tab = Tab::Scan;
+                self.scan_mode = ScanMode::Image;
                 self.decode_file(ctx, path, "剪贴板文件");
             }
             Ok(PasteContent::Text(text)) => {
                 let path = PathBuf::from(&text);
                 if path.is_file() && clipboard::is_image_path(&path) {
                     self.tab = Tab::Scan;
+                    self.scan_mode = ScanMode::Image;
                     self.decode_file(ctx, path, "剪贴板文件");
                 } else {
                     self.tab = Tab::Scan;
@@ -403,6 +619,7 @@ impl App {
             return;
         }
         self.tab = Tab::Scan;
+        self.scan_mode = ScanMode::Image;
         for file in files {
             let path = file.path().to_path_buf();
             if path.is_dir() {
@@ -685,7 +902,7 @@ impl App {
         }
         let mut done = false;
         let mut choose: Option<bool> = None;
-        egui::Modal::new(egui::Id::new("first-run")).show(ctx, |ui| {
+        egui::Modal::new(egui::Id::unique("first-run")).show(ctx, |ui| {
             ui.set_width(470.0);
             ui.heading("欢迎使用二维码闪显 · 桌面版");
             ui.add_space(6.0);
@@ -763,7 +980,7 @@ impl App {
         let mut close = false;
         let mut do_export = false;
         if let Some(state) = &mut self.export {
-            egui::Modal::new(egui::Id::new("export")).show(ctx, |ui| {
+            egui::Modal::new(egui::Id::unique("export")).show(ctx, |ui| {
                 ui.set_width(500.0);
                 ui.heading("导出历史为 7z");
                 ui.add_space(6.0);
@@ -848,7 +1065,7 @@ impl App {
         let mut pick = false;
         let mut import = false;
         if let Some(state) = &mut self.import {
-            egui::Modal::new(egui::Id::new("import")).show(ctx, |ui| {
+            egui::Modal::new(egui::Id::unique("import")).show(ctx, |ui| {
                 ui.set_width(520.0);
                 ui.heading("导入 7z 历史包");
                 ui.add_space(6.0);
@@ -938,7 +1155,7 @@ impl App {
         let count = self.store.entries.len();
         let mut close = false;
         let mut clear = false;
-        egui::Modal::new(egui::Id::new("clear")).show(ctx, |ui| {
+        egui::Modal::new(egui::Id::unique("clear")).show(ctx, |ui| {
             ui.set_width(430.0);
             ui.heading("清空全部历史？");
             ui.add_space(8.0);
@@ -982,7 +1199,7 @@ impl App {
             return;
         }
         let color = if toast.is_error { theme::ERROR } else { theme::TEXT };
-        egui::Area::new(egui::Id::new("toast"))
+        egui::Area::new(egui::Id::unique("toast"))
             .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -34.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
@@ -1010,6 +1227,13 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_decode(&ctx);
+        self.poll_camera(&ctx);
+        if self.tab == Tab::Scan && !self.camera.enumerated {
+            self.enumerate_cameras();
+        }
+        if self.tab != Tab::Scan {
+            self.stop_camera();
+        }
         self.handle_dropped_files(&ctx);
         self.handle_shortcuts(&ctx);
         self.generate_now(&ctx);

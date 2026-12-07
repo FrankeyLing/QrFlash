@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod camera;
 mod clipboard;
 mod decode;
 mod qr;

@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use egui::{Color32, RichText, Ui};
 
-use crate::app::{App, ExportState, ImportState, Tab};
+use crate::app::{App, ExportState, ImportState, ScanMode, Tab};
 use crate::qr::{self, Ec};
 use crate::storage::Direction;
 use crate::theme;
@@ -236,89 +236,24 @@ pub fn scan(app: &mut App, ui: &mut Ui) {
         .show(ui, |ui| {
             ui.heading("扫描二维码");
             ui.label(
-                RichText::new("拖入图片、选择文件，或直接 Ctrl+V 粘贴剪贴板里的图片")
+                RichText::new("用摄像头实时扫码，或从图片文件 / 剪贴板 / 拖拽识别")
                     .size(12.5)
                     .color(theme::MUTED),
             );
-            ui.add_space(14.0);
+            ui.add_space(12.0);
+            scan_mode_selector(app, ui);
+            ui.add_space(12.0);
 
-            egui::Frame::NONE
-                .fill(theme::SURFACE)
-                .stroke(egui::Stroke::new(1.0, theme::BORDER))
-                .corner_radius(16)
-                .inner_margin(egui::Margin::same(18))
-                .show(ui, |ui| {
-                    ui.set_min_height(210.0);
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(4.0);
-                        if let Some(tex) = &app.scan.preview {
-                            ui.add(
-                                egui::Image::from_texture(tex)
-                                    .max_height(170.0)
-                                    .maintain_aspect_ratio(true),
-                            );
-                            if let Some(name) = &app.scan.preview_name {
-                                ui.label(
-                                    RichText::new(name).size(12.0).color(theme::MUTED),
-                                );
-                            }
-                        } else {
-                            ui.add_space(47.0);
-                            ui.label(
-                                RichText::new("把二维码图片拖到这里")
-                                    .size(19.0)
-                                    .color(theme::TEXT),
-                            );
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new("或点下面的按钮 / Ctrl+V 粘贴（Win+V 历史图片也可以）")
-                                    .size(12.5)
-                                    .color(theme::FAINT),
-                            );
-                            ui.add_space(47.0);
-                        }
-                    });
-                });
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new("选择图片文件")
-                                .color(Color32::from_rgb(4, 20, 30)),
-                        )
-                        .fill(theme::ACCENT),
-                    )
-                    .clicked()
-                    && let Some(path) = rfd::FileDialog::new()
-                        .add_filter(
-                            "图片",
-                            &["png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff"],
-                        )
-                        .pick_file()
-                {
-                    app.tab = Tab::Scan;
-                    app.decode_file(
-                        &ui.ctx().clone(),
-                        path,
-                        "文件",
-                    );
-                }
-                if ui.button("从剪贴板识别（Ctrl+V）").clicked() {
-                    let ctx = ui.ctx().clone();
-                    app.paste_from_clipboard(&ctx);
-                }
-                if ui.button("清空图片").clicked() {
-                    app.scan = crate::app::ScanState::default();
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        RichText::new("PNG · JPEG · WebP · BMP · GIF · TIFF · 不上传")
-                            .size(11.0)
-                            .color(theme::FAINT),
-                    );
-                });
-            });
+            // 识别结果优先展示，摄像头预览再长也不会把结果顶到屏幕外。
+            if !app.scan.results.is_empty() {
+                scan_result(app, ui);
+                ui.add_space(14.0);
+            }
+
+            match app.scan_mode {
+                ScanMode::Camera => camera_card(app, ui),
+                ScanMode::Image => image_card(app, ui),
+            }
 
             if app.scan.busy {
                 ui.add_space(14.0);
@@ -335,27 +270,315 @@ pub fn scan(app: &mut App, ui: &mut Ui) {
                             .color(theme::ACCENT),
                     );
                 });
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(100));
             }
 
             if let Some(err) = &app.scan.error {
                 ui.add_space(14.0);
-                egui::Frame::NONE
-                    .fill(theme::ERROR_DARK)
-                    .stroke(egui::Stroke::new(1.0, theme::ERROR))
-                    .corner_radius(10)
-                    .inner_margin(egui::Margin::same(14))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(err).size(13.0).color(theme::ERROR),
-                        );
-                    });
+                error_card(ui, err);
             }
 
-            if !app.scan.results.is_empty() {
-                ui.add_space(14.0);
-                scan_result(app, ui);
+        });
+}
+
+fn scan_mode_selector(app: &mut App, ui: &mut Ui) {
+    ui.horizontal(|ui| {
+        for (mode, label) in [
+            (ScanMode::Camera, "实时摄像头"),
+            (ScanMode::Image, "图片文件"),
+        ] {
+            let selected = app.scan_mode == mode;
+            let button = egui::Button::new(
+                RichText::new(label)
+                    .size(13.5)
+                    .color(if selected { Color32::WHITE } else { theme::TEXT }),
+            )
+            .fill(if selected { theme::ACCENT_DARK } else { theme::SURFACE })
+            .stroke(if selected {
+                egui::Stroke::new(1.0, theme::ACCENT)
+            } else {
+                egui::Stroke::new(1.0, theme::BORDER)
+            })
+            .min_size(egui::vec2(112.0, 34.0));
+            if ui.add(button).clicked() && app.scan_mode != mode {
+                if mode == ScanMode::Image {
+                    app.stop_camera();
+                }
+                app.scan_mode = mode;
             }
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                RichText::new("画面只在本机处理，不保存、不上传")
+                    .size(11.0)
+                    .color(theme::FAINT),
+            );
+        });
+    });
+}
+
+fn camera_card(app: &mut App, ui: &mut Ui) {
+    let entries = app.camera.entries.clone();
+    let selected_name = entries
+        .get(app.camera.selected)
+        .map(|e| e.name.clone())
+        .unwrap_or_else(|| "未检测到摄像头".to_string());
+    let mut start = false;
+    let mut stop = false;
+    let mut refresh = false;
+
+    egui::Frame::NONE
+        .fill(theme::SURFACE)
+        .stroke(egui::Stroke::new(
+            1.0,
+            if app.camera.running {
+                theme::ACCENT
+            } else {
+                theme::BORDER
+            },
+        ))
+        .corner_radius(16)
+        .inner_margin(egui::Margin::same(16))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("摄像头").size(13.0).color(theme::MUTED));
+                ui.add_enabled_ui(!app.camera.running && !entries.is_empty(), |ui| {
+                    egui::ComboBox::from_id_salt("camera-select")
+                        .selected_text(selected_name.clone())
+                        .width(300.0)
+                        .show_ui(ui, |ui| {
+                            for (i, entry) in entries.iter().enumerate() {
+                                ui.selectable_value(
+                                    &mut app.camera.selected,
+                                    i,
+                                    format!("{}  (#{})", entry.name, entry.index),
+                                );
+                            }
+                        });
+                });
+                if ui
+                    .add_enabled(!app.camera.running, egui::Button::new("刷新"))
+                    .clicked()
+                {
+                    refresh = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if app.camera.running {
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("停止").color(theme::ERROR))
+                                    .fill(theme::ERROR_DARK)
+                                    .stroke(egui::Stroke::new(1.0, theme::ERROR)),
+                            )
+                            .clicked()
+                        {
+                            stop = true;
+                        }
+                    } else if ui
+                        .add_enabled(
+                            !entries.is_empty(),
+                            egui::Button::new(
+                                RichText::new("开始实时扫码")
+                                    .strong()
+                                    .color(Color32::from_rgb(4, 20, 30)),
+                            )
+                            .fill(theme::ACCENT),
+                        )
+                        .clicked()
+                    {
+                        start = true;
+                    }
+                });
+            });
+
+            if let Some(err) = &app.camera.list_error {
+                ui.add_space(8.0);
+                ui.label(RichText::new(err).size(12.0).color(theme::ERROR));
+            }
+
+            ui.add_space(10.0);
+            if let Some(tex) = &app.camera.preview {
+                egui::Frame::NONE
+                    .fill(Color32::BLACK)
+                    .corner_radius(10)
+                    .inner_margin(egui::Margin::same(1))
+                    .show(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.add(
+                                egui::Image::from_texture(tex)
+                                    .max_height(300.0)
+                                    .maintain_aspect_ratio(true),
+                            );
+                        });
+                    });
+                ui.add_space(8.0);
+            } else {
+                egui::Frame::NONE
+                    .fill(theme::EXTREME_BG)
+                    .stroke(egui::Stroke::new(1.0, theme::BORDER))
+                    .corner_radius(10)
+                    .inner_margin(egui::Margin::same(20))
+                    .show(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(30.0);
+                            ui.label(
+                                RichText::new(if entries.is_empty() {
+                                    "没有检测到摄像头"
+                                } else {
+                                    "摄像头未开启"
+                                })
+                                .size(17.0)
+                                .color(theme::TEXT),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(
+                                    "点「开始实时扫码」，把手机上的二维码对准镜头即可。\n\
+                                     笔记本前置摄像头、USB 摄像头都可以。",
+                                )
+                                .size(12.0)
+                                .color(theme::FAINT),
+                            );
+                            ui.add_space(30.0);
+                        });
+                    });
+                ui.add_space(8.0);
+            }
+
+            ui.horizontal(|ui| {
+                if app.camera.running {
+                    ui.label(
+                        RichText::new("● 扫描中")
+                            .size(12.5)
+                            .color(theme::GREEN),
+                    );
+                    if let Some(info) = &app.camera.info {
+                        ui.label(RichText::new(info).size(11.5).color(theme::MUTED));
+                    }
+                    ui.label(
+                        RichText::new(format!(
+                            "· {:.0} FPS · 已扫描 {} 帧",
+                            app.camera.fps, app.camera.frames
+                        ))
+                        .size(11.5)
+                        .color(theme::FAINT),
+                    );
+                } else if app.camera.preview.is_some() {
+                    ui.label(RichText::new("已停止").size(12.0).color(theme::FAINT));
+                    if let Some(info) = &app.camera.info {
+                        ui.label(RichText::new(info).size(11.5).color(theme::FAINT));
+                    }
+                    ui.label(
+                        RichText::new(format!("· 共扫描 {} 帧", app.camera.frames))
+                            .size(11.5)
+                            .color(theme::FAINT),
+                    );
+                }
+            });
+            if let Some(err) = &app.camera.error {
+                ui.label(RichText::new(err).size(12.0).color(theme::ERROR));
+            }
+            ui.label(
+                RichText::new(
+                    "保持光线充足，二维码占画面 1/3 以上更容易识别；支持倾斜、反色与轻微模糊。",
+                )
+                .size(11.0)
+                .color(theme::FAINT),
+            );
+        });
+
+    if refresh {
+        app.refresh_cameras();
+    } else if stop {
+        app.stop_camera();
+    } else if start {
+        app.start_camera();
+    }
+}
+
+fn image_card(app: &mut App, ui: &mut Ui) {
+    egui::Frame::NONE
+        .fill(theme::SURFACE)
+        .stroke(egui::Stroke::new(1.0, theme::BORDER))
+        .corner_radius(16)
+        .inner_margin(egui::Margin::same(18))
+        .show(ui, |ui| {
+            ui.set_min_height(190.0);
+            ui.vertical_centered(|ui| {
+                ui.add_space(2.0);
+                if let Some(tex) = &app.scan.preview {
+                    ui.add(
+                        egui::Image::from_texture(tex)
+                            .max_height(150.0)
+                            .maintain_aspect_ratio(true),
+                    );
+                    if let Some(name) = &app.scan.preview_name {
+                        ui.label(RichText::new(name).size(12.0).color(theme::MUTED));
+                    }
+                } else {
+                    ui.add_space(38.0);
+                    ui.label(
+                        RichText::new("把二维码图片拖到这里")
+                            .size(19.0)
+                            .color(theme::TEXT),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("或点下面的按钮 / Ctrl+V 粘贴（Win+V 历史图片也可以）")
+                            .size(12.5)
+                            .color(theme::FAINT),
+                    );
+                    ui.add_space(38.0);
+                }
+            });
+        });
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        if ui
+            .add(
+                egui::Button::new(
+                    RichText::new("选择图片文件").color(Color32::from_rgb(4, 20, 30)),
+                )
+                .fill(theme::ACCENT),
+            )
+            .clicked()
+            && let Some(path) = rfd::FileDialog::new()
+                .add_filter(
+                    "图片",
+                    &["png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff"],
+                )
+                .pick_file()
+        {
+            app.tab = Tab::Scan;
+            app.scan_mode = ScanMode::Image;
+            app.decode_file(&ui.ctx().clone(), path, "文件");
+        }
+        if ui.button("从剪贴板识别（Ctrl+V）").clicked() {
+            let ctx = ui.ctx().clone();
+            app.paste_from_clipboard(&ctx);
+        }
+        if ui.button("清空图片").clicked() {
+            app.scan = crate::app::ScanState::default();
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                RichText::new("PNG · JPEG · WebP · BMP · GIF · TIFF · 不上传")
+                    .size(11.0)
+                    .color(theme::FAINT),
+            );
+        });
+    });
+}
+
+fn error_card(ui: &mut Ui, message: &str) {
+    egui::Frame::NONE
+        .fill(theme::ERROR_DARK)
+        .stroke(egui::Stroke::new(1.0, theme::ERROR))
+        .corner_radius(10)
+        .inner_margin(egui::Margin::same(14))
+        .show(ui, |ui| {
+            ui.label(RichText::new(message).size(13.0).color(theme::ERROR));
         });
 }
 
@@ -365,6 +588,7 @@ fn scan_result(app: &mut App, ui: &mut Ui) {
     let mut open = false;
     let mut generate = false;
     let mut clear = false;
+    let mut continue_scan = false;
     let mut next = 0i64;
 
     egui::Frame::NONE
@@ -449,6 +673,11 @@ fn scan_result(app: &mut App, ui: &mut Ui) {
                         next = 1;
                     }
                 }
+                if app.scan_mode == ScanMode::Camera && !app.camera.running {
+                    if ui.button("继续实时扫描").clicked() {
+                        continue_scan = true;
+                    }
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("清除结果").clicked() {
                         clear = true;
@@ -489,7 +718,9 @@ fn scan_result(app: &mut App, ui: &mut Ui) {
         let text = app.scan.results[app.scan.shown].text.clone();
         app.use_text_for_generate(text);
     }
-    if clear {
+    if continue_scan {
+        app.start_camera();
+    } else if clear {
         app.scan.results.clear();
         app.scan.shown = 0;
         app.scan.error = None;

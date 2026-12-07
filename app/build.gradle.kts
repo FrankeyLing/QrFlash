@@ -12,8 +12,8 @@ android {
         applicationId = "com.frankey.qrflash"
         minSdk = 29          // Android 10
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.2"
+        versionCode = 4
+        versionName = "1.2.1"
     }
 
     buildTypes {

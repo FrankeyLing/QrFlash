@@ -164,6 +164,74 @@ pub fn decode_luma(mut gray: GrayImage) -> Result<Vec<DecodeResult>, String> {
     Err("没有识别到二维码。可以换一张更清晰、码更大的图，或先裁掉无关区域再试。".to_string())
 }
 
+/// 实时画面用的一帧解码预算。
+///
+/// 摄像头每秒送来几十帧，不能像静态图片那样把所有策略都跑一遍：
+/// 先看中心裁剪和整帧，再按 `tick` 轮换两种兜底策略。连续多帧累积下来，
+/// 倾斜、反色、模糊、角落小码都有机会被命中，但单帧开销保持在几十毫秒级。
+pub fn decode_live(frame: &GrayImage, tick: u64) -> Vec<DecodeResult> {
+    let (w, h) = frame.dimensions();
+    if w < 32 || h < 32 {
+        return Vec::new();
+    }
+    let gray = if w.max(h) > 1024 {
+        let scale = 1024.0 / w.max(h) as f32;
+        let nw = ((w as f32 * scale).round() as u32).max(1);
+        let nh = ((h as f32 * scale).round() as u32).max(1);
+        image::imageops::resize(frame, nw, nh, image::imageops::FilterType::Triangle)
+    } else {
+        frame.clone()
+    };
+
+    // 举着手机对准镜头时，码通常在画面中央：先裁剪，省时也更稳。
+    if let Some(center) = center_crop(&gray, 0.72) {
+        let hits = try_decode(&center, "live-center");
+        if !hits.is_empty() {
+            return hits;
+        }
+    }
+    let hits = try_decode(&gray, "live-full");
+    if !hits.is_empty() {
+        return hits;
+    }
+
+    // 每帧只补两种策略，轮换覆盖：反色、对比、锐化、Otsu、中心 2×、分块。
+    let variants = 6usize;
+    let first = (tick as usize * 2) % variants;
+    for step in 0..2 {
+        let idx = (first + step) % variants;
+        let image = match idx {
+            0 => invert(&gray),
+            1 => stretch_contrast(&gray),
+            2 => sharpen(&gray),
+            3 => otsu_threshold(&gray),
+            4 => match center_crop(&gray, 0.55) {
+                Some(crop) => image::imageops::resize(
+                    &crop,
+                    crop.width() * 2,
+                    crop.height() * 2,
+                    image::imageops::FilterType::Nearest,
+                ),
+                None => continue,
+            },
+            _ => {
+                // 先中心块，再四个角，最后四条边；每出现一次 tile 策略就换一块。
+                const ORDER: [usize; 9] = [4, 0, 2, 6, 8, 1, 3, 5, 7];
+                let which = ORDER[(tick as usize / 3) % 9];
+                match tile_at(&gray, which) {
+                    Some(tile) => tile,
+                    None => continue,
+                }
+            }
+        };
+        let hits = try_decode(&image, &format!("live-extra-{idx}"));
+        if !hits.is_empty() {
+            return hits;
+        }
+    }
+    Vec::new()
+}
+
 fn try_decode(gray: &GrayImage, strategy: &str) -> Vec<DecodeResult> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -361,6 +429,21 @@ fn center_crop(src: &GrayImage, ratio: f32) -> Option<GrayImage> {
     let left = (w - side) / 2;
     let top = (h - side) / 2;
     Some(image::imageops::crop_imm(src, left, top, side, side).to_image())
+}
+
+/// 只取第 `idx` 个 3×3 分块（0..9），实时解码每帧只需要算一块。
+fn tile_at(src: &GrayImage, idx: usize) -> Option<GrayImage> {
+    let (w, h) = src.dimensions();
+    let tw = ((w as f32 * 0.44) as u32).max(96).min(w);
+    let th = ((h as f32 * 0.44) as u32).max(96).min(h);
+    if tw == w && th == h {
+        return None;
+    }
+    let xs = [0, w.saturating_sub(tw) / 2, w.saturating_sub(tw)];
+    let ys = [0, h.saturating_sub(th) / 2, h.saturating_sub(th)];
+    let x = xs[idx % 3];
+    let y = ys[(idx / 3) % 3];
+    Some(image::imageops::crop_imm(src, x, y, tw, th).to_image())
 }
 
 /// 3×3 重叠分块，块边长约为画面的 44%，覆盖整张图。
@@ -564,6 +647,66 @@ mod tests {
         let result = decode_luma(img);
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("没有识别到二维码"));
+    }
+
+    #[test]
+    fn live_frame_decodes_in_center() {
+        let text = "https://example.com/live-camera";
+        let frame = embed(&small_rendered(text, 420), 1280, 720, 430, 150);
+        let hits = decode_live(&frame, 0);
+        assert!(hits.iter().any(|h| h.text == text), "实时中心码没有解出");
+    }
+
+    #[test]
+    fn live_tilted_frame_decodes_within_budget() {
+        let text = "https://example.com/live-tilted";
+        let frame = embed(&small_rendered(text, 420), 1280, 720, 430, 150);
+        let tilted = rotate_any(&frame, 13.0);
+        let mut found = None;
+        for tick in 0..12 {
+            if let Some(hit) = decode_live(&tilted, tick).into_iter().next() {
+                found = Some(hit.text);
+                break;
+            }
+        }
+        assert_eq!(found.as_deref(), Some(text), "倾斜实时帧在 12 帧预算内没有解出");
+    }
+
+    #[test]
+    fn live_inverted_and_blurred_frames_decode_eventually() {
+        let text = "https://example.com/live-degraded";
+        let frame = embed(&small_rendered(text, 460), 1280, 720, 410, 130);
+        let degraded = blur(&invert(&frame));
+        let mut found = false;
+        for tick in 0..12 {
+            if decode_live(&degraded, tick).iter().any(|h| h.text == text) {
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "反色+模糊的实时帧在 12 帧预算内没有解出");
+    }
+
+    #[test]
+    fn live_small_corner_code_decodes_within_budget() {
+        let text = "https://example.com/live-corner";
+        let frame = embed(&small_rendered(text, 300), 1280, 720, 60, 400);
+        let mut found = false;
+        for tick in 0..24 {
+            if decode_live(&frame, tick).iter().any(|h| h.text == text) {
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "角落小码在 24 帧预算内没有解出");
+    }
+
+    #[test]
+    fn live_blank_frame_is_cheap_and_returns_nothing() {
+        let frame = GrayImage::from_pixel(1280, 720, Luma([238]));
+        for tick in 0..6 {
+            assert!(decode_live(&frame, tick).is_empty());
+        }
     }
 
     #[test]

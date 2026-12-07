@@ -82,6 +82,9 @@ pub struct Settings {
     pub first_run_done: bool,
     /// 上次选择的纠错级别 key：L/M/Q/H。
     pub ec: String,
+    /// 上次使用的摄像头名称（空表示还没选过）。
+    #[serde(default)]
+    pub camera: String,
 }
 
 impl Default for Settings {
@@ -90,6 +93,7 @@ impl Default for Settings {
             history_enabled: true,
             first_run_done: false,
             ec: "M".to_string(),
+            camera: String::new(),
         }
     }
 }
@@ -608,6 +612,7 @@ mod tests {
                 history_enabled: false,
                 first_run_done: true,
                 ec: "M".to_string(),
+                camera: String::new(),
             },
             warnings: Vec::new(),
         };
