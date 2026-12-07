@@ -1,0 +1,30 @@
+[package]
+name = "qrflash-desktop"
+version = "1.2.0"
+edition = "2024"
+rust-version = "1.93"
+description = "QrFlash Desktop - offline QR code generator and reader"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "qrflash-desktop"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "system_fonts", "x11", "wayland"] }
+egui = "0.38"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif", "tiff"] }
+qrcode = "0.15"
+rqrr = "0.11"
+quircs = "0.10"
+arboard = "3.7"
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
+sevenz-rust2 = { version = "0.27", default-features = false, features = ["aes256", "compress", "util"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+uuid = { version = "1", features = ["v4", "serde"] }
+encoding_rs = "0.8"
+chrono = { version = "0.4", features = ["serde", "clock"] }
+webbrowser = "1"

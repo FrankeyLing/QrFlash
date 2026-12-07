@@ -14,3 +14,4 @@ local.properties
 *.keystore
 !debug.keystore
 output-metadata.json
+/desktop/target/
