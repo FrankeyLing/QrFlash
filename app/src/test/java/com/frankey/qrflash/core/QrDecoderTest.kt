@@ -148,7 +148,7 @@ class QrDecoderTest {
     private fun encodeRawPayload(payload: ByteArray, ec: ErrorCorrectionLevel = ErrorCorrectionLevel.M): QrCode {
         val latin = String(payload, StandardCharsets.ISO_8859_1)
         val hints = mapOf(
-            EncodeHintType.CHARACTER_SET to "ISO-8859-1",
+            // 不传 CHARACTER_SET：ZXing 对 Latin-1 字符直接按字节段编码，不会写入 ECI。
             EncodeHintType.ERROR_CORRECTION to ec,
             EncodeHintType.MARGIN to 0,
         )
@@ -391,11 +391,56 @@ class QrDecoderTest {
 
     @Test
     fun utf8ChinesePayloadDecodesOnPixelsAndCamera() {
-        val original = "你好，这是一段很长的中文二维码内容：二维码闪显 2026。".repeat(6)
+        val original = "你好，这是一段很长的中文二维码内容：二维码闪显 2026。".repeat(8)
         val qr = QrEncoder.encode(original, EcLevel.H)
         val img = render(qr, module = 4)
 
         assertEquals(original, QrDecoder.decodePixels(renderedPixels(img), img.w, img.h))
         assertEquals(original, decodeWithinFrames(img, frames = 4))
+    }
+
+    @Test
+    fun pureByteGbkQrDecodesExactly() {
+        // 没有 ECI、整个字节段直接塞 GBK 字节的旧码：ZXing 会猜成 ISO-8859-1，
+        // 必须按 GB18030 还原。内容含典型的中文标点与长段文本。
+        val original = "二维码闪显：" + "这是一条完全用 GBK 字节写入、没有 ECI 的旧二维码内容，包含「引号」、顿号、3×3 分块与 180° 旋转。".repeat(6)
+        val payload = original.toByteArray(Charset.forName("GB18030"))
+        val qr = encodeRawPayload(payload, ErrorCorrectionLevel.M)
+        val img = render(qr, module = 4)
+        assertEquals(original, QrDecoder.decodePixels(renderedPixels(img), img.w, img.h))
+        assertEquals(original, decodeWithinFrames(img, frames = 4))
+    }
+
+    @Test
+    fun desktopGeneratedMultiSegmentQrDecodesExactly() {
+        // 桌面端用 Rust qrcode crate 生成的版本 38-Q 二维码：UTF-8 字节被切成 21 段，
+        // 其中 11 段被编码成 Kanji 段。ZXing 的 BYTE_SEGMENTS 只有残缺的字节段，
+        // Result.text 也会把中文切坏；必须从数据码字重走位流才能原样取回。
+        val rows = javaClass.getResourceAsStream("/qr/qrflash_20261219_223928.matrix.txt")!!
+            .use { it.readBytes().toString(Charsets.US_ASCII) }
+            .trim().lines()
+        val expected = javaClass.getResourceAsStream("/qr/qrflash_20261219_223928.expected.txt")!!
+            .use { it.readBytes().toString(Charsets.UTF_8) }
+        assertEquals(169, rows.size)
+        assertEquals(169, rows[0].length)
+
+        // 按 6 px/模块 + 4 模块静区渲染成 1062×1062 的 ARGB 像素，走相册入口的完整路径。
+        val module = 6
+        val quiet = 4
+        val side = (169 + quiet * 2) * module
+        val pixels = IntArray(side * side) { 0xFFFFFFFF.toInt() }
+        for (r in 0 until 169) {
+            for (c in 0 until 169) {
+                if (rows[r][c] != '1') continue
+                val x0 = (c + quiet) * module
+                val y0 = (r + quiet) * module
+                for (dy in 0 until module) for (dx in 0 until module) {
+                    pixels[(y0 + dy) * side + x0 + dx] = 0xFF000000.toInt()
+                }
+            }
+        }
+        val w = side
+        val h = side
+        assertEquals(expected, QrDecoder.decodePixelsMulti(pixels, w, h))
     }
 }

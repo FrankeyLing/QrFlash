@@ -110,8 +110,8 @@
 
 从 [Releases](../../releases) 下载最新版本：
 
-- **Android**：`QrFlash-1.2.2.apk`，Android 10 及以上，直接安装。
-- **Windows**：`QrFlash-Desktop-1.2.2-windows-x64.zip`，解压后运行 `qrflash-desktop.exe`，Windows 10/11 x64。
+- **Android**：`QrFlash-1.2.3.apk`，Android 10 及以上，直接安装。
+- **Windows**：`QrFlash-Desktop-1.2.3-windows-x64.zip`，解压后运行 `qrflash-desktop.exe`，Windows 10/11 x64。
 
 ### 自行编译 Android
 
@@ -185,6 +185,7 @@ Android 关键实现点：
 7. **每帧只做有限兜底**：实时预览每帧只额外尝试 2 种策略（轮换），保证预览流畅；相册静态图则把所有策略和分块全部跑一遍。
 8. **缓冲区按 `rowStride` 拷贝**：兼容相机 Y 平面每行 padding，以及「最后一行没有 padding」的缓冲区长度。
 9. **相册 EXIF 方向**：倒置照片会再按 180° 旋转解一次。
+10. **多段/混合模式的文本还原**：不直接使用 ZXing 的 `Result.text`，而是从数据码字重走一遍 QR 位流，按数字 / 字母数字 / 字节 / Kanji / 汉字模式还原原始字节，再按 UTF-8 → UTF-16 BOM → GB18030 解释。桌面端 `qrcode` crate 会把 UTF-8 字节拆成多段、部分字节对落进 Kanji 段，这类码在 Android 上也不再乱码；仓库内有对应图片的回归测试。
 
 ## 项目结构
 
@@ -217,7 +218,7 @@ desktop/src/                              # Windows 桌面端（Rust）
 
 ## 测试
 
-Android（23 个）：
+Android（25 个）：
 
 ```bash
 ./gradlew :app:testDebugUnitTest

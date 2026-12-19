@@ -11,6 +11,8 @@ import com.google.zxing.Result
 import com.google.zxing.ResultMetadataType
 import com.google.zxing.common.GlobalHistogramBinarizer
 import com.google.zxing.common.HybridBinarizer
+import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
+import com.google.zxing.qrcode.decoder.Version
 import java.io.ByteArrayOutputStream
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
@@ -304,45 +306,206 @@ object QrDecoder {
 
     // ------------------------------------------------------------ 文本还原
 
-    private data class ParsedPayload(val text: String, val usedUtf8: Boolean)
+    private data class ParsedPayload(val text: String, val confident: Boolean)
+
+    private data class RawPayload(val bytes: ByteArray, val hasWideModes: Boolean)
 
     private val gb18030: Charset = Charset.forName("GB18030")
     private val utf16le: Charset = Charset.forName("UTF-16LE")
     private val utf16be: Charset = Charset.forName("UTF-16BE")
+    private const val ALPHANUMERIC_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:"
 
     /**
      * 把 ZXing 的结果还原成文本。
      *
-     * ZXing 在二维码没有 ECI 时只能猜字符集：有的码直接塞 GBK/GB18030 字节，
-     * 有的码是 UTF-8 却会被猜成 ISO-8859-1 / Shift_JIS，中文就成了乱码。
-     * 这里沿用桌面端的做法：拿到字节段后按 UTF-8 严格校验 → UTF-16 BOM →
-     * GB18030 的顺序还原。UTF-8 可严格解出时以字节段为准；否则只在 ZXing 的
-     * 结果明显是乱码（含 U+FFFD 或成片 Latin-1 字符）时才用 GB18030 兜底，
-     * 这样 ECI 明确声明的 Shift_JIS 等字符集仍沿用 ZXing 的结果。
+     * ZXing 3.5.3 在没有 ECI 时会按字节段逐段猜字符集，而且把 Kanji 段按
+     * Shift_JIS 解成文本。很多生成器（例如桌面端用的 Rust `qrcode` crate）
+     * 会把 UTF-8 字节按最优分段切成多段，甚至把成对的 UTF-8 字节编码成
+     * Kanji 段——这时 ZXing 的 `BYTE_SEGMENTS` 只是残缺的字节段，
+     * `Result.text` 也会把中文切坏。
+     *
+     * 所以这里改从数据码字（Result.rawBytes）重新走一遍 QR 位流，把所有段
+     * （数字 / 字母数字 / 字节 / Kanji / 汉字）都还原成原始字节，再按
+     * UTF-8 BOM / 严格 UTF-8 → UTF-16 BOM → GB18030 的顺序解释，
+     * 与桌面端 `payload_to_text` 一致。遇到 ECI 或无法解析的结构时沿用
+     * ZXing 的文本结果。
      */
     private fun resolveText(result: Result): String {
         val zxing = result.text.orEmpty()
-        val raw = collectByteSegments(result)
-        if (raw == null || raw.isEmpty()) return zxing
-        val parsed = decodePayload(raw) ?: return zxing
-        if (zxing.isEmpty() || parsed.text == zxing || parsed.usedUtf8) return parsed.text
-        if (looksBroken(zxing)) return parsed.text
+        val payload = extractRawPayload(result) ?: return zxing
+        val parsed = decodePayload(payload.bytes) ?: return zxing
+        if (parsed.confident) return parsed.text
+        // 真正的 Shift_JIS / GB2312 中文模式，ZXing 解出来比按 GB18030 猜更准。
+        if (payload.hasWideModes) return zxing
+        if (zxing.isEmpty() || parsed.text == zxing || looksBroken(zxing)) return parsed.text
         return zxing
     }
 
-    private fun collectByteSegments(result: Result): ByteArray? {
-        val segments = result.resultMetadata
-            ?.get(ResultMetadataType.BYTE_SEGMENTS) as? List<*>
-            ?: return null
-        val out = ByteArrayOutputStream()
-        var any = false
-        for (segment in segments) {
-            if (segment is ByteArray) {
-                out.write(segment)
-                any = true
-            }
+    /** 从 QR 数据码字里还原出所有段的原始字节；含 ECI 或结构异常时返回 null。 */
+    private fun extractRawPayload(result: Result): RawPayload? {
+        val raw = result.rawBytes ?: return null
+        val levelName = result.resultMetadata
+            ?.get(ResultMetadataType.ERROR_CORRECTION_LEVEL) as? String ?: return null
+        val level = when (levelName) {
+            "L" -> ErrorCorrectionLevel.L
+            "M" -> ErrorCorrectionLevel.M
+            "Q" -> ErrorCorrectionLevel.Q
+            "H" -> ErrorCorrectionLevel.H
+            else -> return null
         }
-        return if (any) out.toByteArray() else null
+        val version = versionForDataLength(raw.size, level) ?: return null
+        return parseQrPayload(raw, version.versionNumber)
+    }
+
+    /** 版本 + 纠错级别决定数据码字总数，用它与 ZXing 交回的 rawBytes 长度反查版本。 */
+    private fun versionForDataLength(dataCodewords: Int, level: ErrorCorrectionLevel): Version? {
+        for (v in 1..40) {
+            val version = Version.getVersionForNumber(v)
+            val blocks = version.getECBlocksForLevel(level)
+            var total = 0
+            for (block in blocks.ecBlocks) total += block.count * block.dataCodewords
+            if (total == dataCodewords) return version
+        }
+        return null
+    }
+
+    /**
+     * 解析 QR 数据码字的位流，把所有字符模式都还原成原始字节。
+     *
+     * Kanji / 汉字模式还原为编码时的两字节原样（不做 Shift_JIS / GB2312 解码），
+     * 这样像 `qrcode` crate 这样把 UTF-8 字节对塞进 Kanji 段的码也能原样取回。
+     */
+    private fun parseQrPayload(data: ByteArray, version: Int): RawPayload? {
+        val bits = BitReader(data)
+        val out = ByteArrayOutputStream(data.size)
+        var hasWideModes = false
+        var fc1 = false
+        val numericBits = countBits(version, 10, 12, 14)
+        val alnumBits = countBits(version, 9, 11, 13)
+        val byteBits = countBits(version, 8, 16, 16)
+        val kanjiBits = countBits(version, 8, 10, 12)
+        val hanziBits = countBits(version, 8, 10, 12)
+        try {
+            while (bits.available() >= 4) {
+                when (bits.read(4)) {
+                    0 -> return RawPayload(out.toByteArray(), hasWideModes)
+                    1 -> { // 数字
+                        var count = bits.read(numericBits)
+                        while (count >= 3) {
+                            val n = bits.read(10)
+                            if (n > 999) return null
+                            out.write('0'.code + n / 100)
+                            out.write('0'.code + (n / 10) % 10)
+                            out.write('0'.code + n % 10)
+                            count -= 3
+                        }
+                        if (count == 2) {
+                            val n = bits.read(7)
+                            if (n > 99) return null
+                            out.write('0'.code + n / 10)
+                            out.write('0'.code + n % 10)
+                        } else if (count == 1) {
+                            val n = bits.read(4)
+                            if (n > 9) return null
+                            out.write('0'.code + n)
+                        }
+                    }
+                    2 -> { // 字母数字
+                        var count = bits.read(alnumBits)
+                        val sb = StringBuilder(count)
+                        while (count > 1) {
+                            val n = bits.read(11)
+                            val hi = n / 45
+                            val lo = n % 45
+                            if (hi >= ALPHANUMERIC_CHARS.length) return null
+                            sb.append(ALPHANUMERIC_CHARS[hi])
+                            sb.append(ALPHANUMERIC_CHARS[lo])
+                            count -= 2
+                        }
+                        if (count == 1) {
+                            val n = bits.read(6)
+                            if (n >= ALPHANUMERIC_CHARS.length) return null
+                            sb.append(ALPHANUMERIC_CHARS[n])
+                        }
+                        if (fc1) {
+                            var i = 0
+                            while (i < sb.length) {
+                                if (sb[i] == '%') {
+                                    if (i + 1 < sb.length && sb[i + 1] == '%') {
+                                        sb.deleteCharAt(i + 1)
+                                    } else {
+                                        sb.setCharAt(i, '\u001D')
+                                    }
+                                }
+                                i++
+                            }
+                        }
+                        for (ch in sb) out.write(ch.code)
+                    }
+                    3 -> { // 结构化追加：序号 + 奇偶校验
+                        bits.read(16)
+                    }
+                    4 -> { // 字节
+                        val count = bits.read(byteBits)
+                        for (i in 0 until count) out.write(bits.read(8))
+                    }
+                    5 -> fc1 = true
+                    7 -> return null // ECI：字符集由码内声明，交给 ZXing 处理
+                    8 -> { // Kanji：还原为原始两字节
+                        hasWideModes = true
+                        val count = bits.read(kanjiBits)
+                        repeat(count) {
+                            val n = bits.read(13)
+                            var code = ((n / 0xC0) shl 8) or (n % 0xC0)
+                            code += if (code < 0x1F00) 0x8140 else 0xC140
+                            out.write((code shr 8) and 0xFF)
+                            out.write(code and 0xFF)
+                        }
+                    }
+                    9 -> fc1 = true
+                    13 -> { // 汉字（GB2312）
+                        hasWideModes = true
+                        val subset = bits.read(4)
+                        val count = bits.read(hanziBits)
+                        if (subset != 1) return null
+                        repeat(count) {
+                            val n = bits.read(13)
+                            var code = ((n / 0x60) shl 8) or (n % 0x60)
+                            code += if (code < 0x0A00) 0x0A1A1 else 0x0A6A1
+                            out.write((code shr 8) and 0xFF)
+                            out.write(code and 0xFF)
+                        }
+                    }
+                    else -> return null
+                }
+            }
+        } catch (_: BitReadOverflow) {
+            return null
+        }
+        return RawPayload(out.toByteArray(), hasWideModes)
+    }
+
+    private fun countBits(version: Int, small: Int, medium: Int, large: Int): Int =
+        if (version <= 9) small else if (version <= 26) medium else large
+
+    private class BitReadOverflow : RuntimeException()
+
+    private class BitReader(private val data: ByteArray) {
+        private var pos = 0
+        private val total = data.size * 8
+
+        fun available(): Int = total - pos
+
+        fun read(n: Int): Int {
+            if (n < 0 || n > 24 || n > available()) throw BitReadOverflow()
+            var v = 0
+            repeat(n) {
+                val bit = (data[pos ushr 3].toInt() ushr (7 - (pos and 7))) and 1
+                v = (v shl 1) or bit
+                pos++
+            }
+            return v
+        }
     }
 
     /** 桌面端 payload_to_text 的 Kotlin 版本。 */
@@ -354,16 +517,16 @@ object QrDecoder {
 
         if (startsWith(bytes, 0xEF, 0xBB, 0xBF)) {
             val utf8 = decodeUtf8Strict(bytes.copyOfRange(3, bytes.size))
-            if (utf8 != null) return ParsedPayload(utf8, usedUtf8 = true)
+            if (utf8 != null) return ParsedPayload(utf8, confident = true)
         }
         if (startsWith(bytes, 0xFF, 0xFE)) {
-            return ParsedPayload(String(bytes.copyOfRange(2, bytes.size), utf16le), usedUtf8 = false)
+            return ParsedPayload(String(bytes.copyOfRange(2, bytes.size), utf16le), confident = true)
         }
         if (startsWith(bytes, 0xFE, 0xFF)) {
-            return ParsedPayload(String(bytes.copyOfRange(2, bytes.size), utf16be), usedUtf8 = false)
+            return ParsedPayload(String(bytes.copyOfRange(2, bytes.size), utf16be), confident = true)
         }
-        decodeUtf8Strict(bytes)?.let { return ParsedPayload(it, usedUtf8 = true) }
-        return ParsedPayload(String(bytes, gb18030), usedUtf8 = false)
+        decodeUtf8Strict(bytes)?.let { return ParsedPayload(it, confident = true) }
+        return ParsedPayload(String(bytes, gb18030), confident = false)
     }
 
     private fun decodeUtf8Strict(bytes: ByteArray): String? {

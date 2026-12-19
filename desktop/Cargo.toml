@@ -1,6 +1,6 @@
 [package]
 name = "qrflash-desktop"
-version = "1.2.2"
+version = "1.2.3"
 edition = "2024"
 rust-version = "1.93"
 description = "QrFlash Desktop - offline QR code generator and reader"
