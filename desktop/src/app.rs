@@ -138,6 +138,8 @@ pub(crate) struct App {
     pub first_run_choice: bool,
     pub warning: Option<String>,
     pub toast: Option<Toast>,
+    /// 生成页的「全屏展示」：隐藏面板，把二维码铺满窗口并进入系统全屏。
+    pub fullscreen_qr: bool,
     /// 保持一个剪贴板句柄存活：X11 在没有剪贴板管理器时会随句柄析构而丢内容。
     _clip_keepalive: Option<arboard::Clipboard>,
 }
@@ -173,7 +175,57 @@ impl App {
             first_run_choice,
             warning,
             toast: None,
+            fullscreen_qr: false,
             _clip_keepalive: arboard::Clipboard::new().ok(),
+        }
+    }
+
+    pub(crate) fn enter_fullscreen_qr(&mut self, ctx: &egui::Context) {
+        if self.qr.is_none() {
+            return;
+        }
+        self.fullscreen_qr = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+        ctx.request_repaint();
+    }
+
+    pub(crate) fn exit_fullscreen_qr(&mut self, ctx: &egui::Context) {
+        if !self.fullscreen_qr {
+            return;
+        }
+        self.fullscreen_qr = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        ctx.request_repaint();
+    }
+
+    fn show_fullscreen_qr(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let rect = ui.max_rect();
+        let response = ui.allocate_rect(rect, egui::Sense::click());
+        let painter = ui.painter();
+        painter.rect_filled(rect, 0.0, Color32::WHITE);
+
+        if let Some(tex) = &self.qr_texture {
+            let pad = (rect.width().min(rect.height()) * 0.04).max(16.0);
+            let side = (rect.width().min(rect.height()) - pad * 2.0).max(64.0);
+            let image_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(side, side));
+            painter.image(
+                tex.id(),
+                image_rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+        painter.text(
+            egui::pos2(rect.center().x, rect.max.y - 18.0),
+            egui::Align2::CENTER_CENTER,
+            "点击任意处或按 Esc 退出全屏",
+            egui::FontId::proportional(13.0),
+            Color32::from_rgb(120, 128, 136),
+        );
+
+        let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        if escape || response.clicked() {
+            self.exit_fullscreen_qr(ctx);
         }
     }
 
@@ -1233,6 +1285,13 @@ impl eframe::App for App {
         }
         if self.tab != Tab::Scan {
             self.stop_camera();
+        }
+        if self.fullscreen_qr && self.qr.is_none() {
+            self.exit_fullscreen_qr(&ctx);
+        }
+        if self.fullscreen_qr {
+            self.show_fullscreen_qr(&ctx, ui);
+            return;
         }
         self.handle_dropped_files(&ctx);
         self.handle_shortcuts(&ctx);

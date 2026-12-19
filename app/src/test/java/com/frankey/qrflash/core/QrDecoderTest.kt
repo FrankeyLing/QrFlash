@@ -1,5 +1,11 @@
 package com.frankey.qrflash.core
 
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.EncodeHintType
+import com.google.zxing.qrcode.QRCodeWriter
+import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
+import java.nio.charset.Charset
+import java.nio.charset.StandardCharsets
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -136,6 +142,28 @@ class QrDecoderTest {
             if (hit != null) return hit
         }
         return null
+    }
+
+    /** 按原始字节编码二维码（不写 UTF-8 ECI），模拟国内很多直接塞 GBK 字节的旧码。 */
+    private fun encodeRawPayload(payload: ByteArray, ec: ErrorCorrectionLevel = ErrorCorrectionLevel.M): QrCode {
+        val latin = String(payload, StandardCharsets.ISO_8859_1)
+        val hints = mapOf(
+            EncodeHintType.CHARACTER_SET to "ISO-8859-1",
+            EncodeHintType.ERROR_CORRECTION to ec,
+            EncodeHintType.MARGIN to 0,
+        )
+        val matrix = QRCodeWriter().encode(latin, BarcodeFormat.QR_CODE, 0, 0, hints)
+        val size = matrix.width
+        val modules = BooleanArray(size * size)
+        for (y in 0 until size) {
+            for (x in 0 until size) modules[y * size + x] = matrix.get(x, y)
+        }
+        return QrCode(size, modules)
+    }
+
+    private fun renderedPixels(img: GrayImage): IntArray = IntArray(img.px.size) { i ->
+        val v = img.px[i]
+        (0xFF shl 24) or (v shl 16) or (v shl 8) or v
     }
 
     @Test
@@ -332,5 +360,42 @@ class QrDecoderTest {
             (0xFF shl 24) or (v shl 16) or (v shl 8) or v
         }
         assertEquals(text, QrDecoder.decodePixelsMulti(pixels, w, h))
+    }
+
+    @Test
+    fun gbkEncodedChinesePayloadDecodesWithoutMojibake() {
+        // 没有 ECI、直接塞 GBK/GB18030 字节的中文码：Android 之前按错误字符集解会乱码。
+        val original = "## Android 扫码为什么会有乱码\n\n" +
+            "只把 `MultiFormatReader` 套在相机帧上，实际用起来会很难扫：码偏一点、歪十几度、离远一点、" +
+            "焦点没跟上，就一片「识别中」。\n\n" +
+            "1. 传感器方向校正\n2. 超大帧先降采样\n3. 多区域策略：整帧、中心方形、中心放大、3×3 重叠分块\n" +
+            "9. 相册 EXIF 方向：倒置照片会再按 180° 旋转解一次。"
+        val payload = original.toByteArray(Charset.forName("GB18030"))
+        val qr = encodeRawPayload(payload)
+        val img = render(qr, module = 4)
+
+        assertEquals(original, QrDecoder.decodePixels(renderedPixels(img), img.w, img.h))
+        // 相机帧路径（亮度平面）走同一套文本还原。
+        assertEquals(original, decodeWithinFrames(img, frames = 4))
+    }
+
+    @Test
+    fun gbkLongPayloadDecodesOnCameraPath() {
+        val original = "二维码闪显：中文长内容测试。" + "这一节说明多区域、反光与倾斜场景下的解码策略。".repeat(12)
+        val payload = original.toByteArray(Charset.forName("GB18030"))
+        val qr = encodeRawPayload(payload, ErrorCorrectionLevel.Q)
+        val img = render(qr, module = 3)
+
+        assertEquals(original, decodeWithinFrames(img, frames = 4))
+    }
+
+    @Test
+    fun utf8ChinesePayloadDecodesOnPixelsAndCamera() {
+        val original = "你好，这是一段很长的中文二维码内容：二维码闪显 2026。".repeat(6)
+        val qr = QrEncoder.encode(original, EcLevel.H)
+        val img = render(qr, module = 4)
+
+        assertEquals(original, QrDecoder.decodePixels(renderedPixels(img), img.w, img.h))
+        assertEquals(original, decodeWithinFrames(img, frames = 4))
     }
 }

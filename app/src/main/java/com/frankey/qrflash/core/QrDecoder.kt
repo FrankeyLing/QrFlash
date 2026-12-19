@@ -7,8 +7,14 @@ import com.google.zxing.InvertedLuminanceSource
 import com.google.zxing.LuminanceSource
 import com.google.zxing.MultiFormatReader
 import com.google.zxing.PlanarYUVLuminanceSource
+import com.google.zxing.Result
+import com.google.zxing.ResultMetadataType
 import com.google.zxing.common.GlobalHistogramBinarizer
 import com.google.zxing.common.HybridBinarizer
+import java.io.ByteArrayOutputStream
+import java.nio.charset.Charset
+import java.nio.charset.CodingErrorAction
+import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.max
 import kotlin.math.min
@@ -41,7 +47,6 @@ object QrDecoder {
     private val atomicHints: Map<DecodeHintType, Any> = mapOf(
         DecodeHintType.TRY_HARDER to true,
         DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
-        DecodeHintType.CHARACTER_SET to "UTF-8",
     )
 
     /** 连续帧之间的策略轮转，用来把开销大的策略摊到多帧上。 */
@@ -285,7 +290,7 @@ object QrDecoder {
                 BinaryBitmap(if (global) GlobalHistogramBinarizer(luminance) else HybridBinarizer(luminance)),
             )
         }.getOrNull()
-        if (first != null) return first.text
+        if (first != null) return resolveText(first)
 
         // 同一区域换另一种二值化再试一次：Hybrid 怕极低对比，Global 怕光斑，互补。
         val second = runCatching {
@@ -294,8 +299,98 @@ object QrDecoder {
                 BinaryBitmap(if (global) HybridBinarizer(luminance) else GlobalHistogramBinarizer(luminance)),
             )
         }.getOrNull()
-        return second?.text
+        return second?.let { resolveText(it) }
     }
+
+    // ------------------------------------------------------------ 文本还原
+
+    private data class ParsedPayload(val text: String, val usedUtf8: Boolean)
+
+    private val gb18030: Charset = Charset.forName("GB18030")
+    private val utf16le: Charset = Charset.forName("UTF-16LE")
+    private val utf16be: Charset = Charset.forName("UTF-16BE")
+
+    /**
+     * 把 ZXing 的结果还原成文本。
+     *
+     * ZXing 在二维码没有 ECI 时只能猜字符集：有的码直接塞 GBK/GB18030 字节，
+     * 有的码是 UTF-8 却会被猜成 ISO-8859-1 / Shift_JIS，中文就成了乱码。
+     * 这里沿用桌面端的做法：拿到字节段后按 UTF-8 严格校验 → UTF-16 BOM →
+     * GB18030 的顺序还原。UTF-8 可严格解出时以字节段为准；否则只在 ZXing 的
+     * 结果明显是乱码（含 U+FFFD 或成片 Latin-1 字符）时才用 GB18030 兜底，
+     * 这样 ECI 明确声明的 Shift_JIS 等字符集仍沿用 ZXing 的结果。
+     */
+    private fun resolveText(result: Result): String {
+        val zxing = result.text.orEmpty()
+        val raw = collectByteSegments(result)
+        if (raw == null || raw.isEmpty()) return zxing
+        val parsed = decodePayload(raw) ?: return zxing
+        if (zxing.isEmpty() || parsed.text == zxing || parsed.usedUtf8) return parsed.text
+        if (looksBroken(zxing)) return parsed.text
+        return zxing
+    }
+
+    private fun collectByteSegments(result: Result): ByteArray? {
+        val segments = result.resultMetadata
+            ?.get(ResultMetadataType.BYTE_SEGMENTS) as? List<*>
+            ?: return null
+        val out = ByteArrayOutputStream()
+        var any = false
+        for (segment in segments) {
+            if (segment is ByteArray) {
+                out.write(segment)
+                any = true
+            }
+        }
+        return if (any) out.toByteArray() else null
+    }
+
+    /** 桌面端 payload_to_text 的 Kotlin 版本。 */
+    private fun decodePayload(raw: ByteArray): ParsedPayload? {
+        var end = raw.size
+        while (end > 0 && raw[end - 1].toInt() == 0) end--
+        val bytes = raw.copyOf(end)
+        if (bytes.isEmpty()) return null
+
+        if (startsWith(bytes, 0xEF, 0xBB, 0xBF)) {
+            val utf8 = decodeUtf8Strict(bytes.copyOfRange(3, bytes.size))
+            if (utf8 != null) return ParsedPayload(utf8, usedUtf8 = true)
+        }
+        if (startsWith(bytes, 0xFF, 0xFE)) {
+            return ParsedPayload(String(bytes.copyOfRange(2, bytes.size), utf16le), usedUtf8 = false)
+        }
+        if (startsWith(bytes, 0xFE, 0xFF)) {
+            return ParsedPayload(String(bytes.copyOfRange(2, bytes.size), utf16be), usedUtf8 = false)
+        }
+        decodeUtf8Strict(bytes)?.let { return ParsedPayload(it, usedUtf8 = true) }
+        return ParsedPayload(String(bytes, gb18030), usedUtf8 = false)
+    }
+
+    private fun decodeUtf8Strict(bytes: ByteArray): String? {
+        val decoder = StandardCharsets.UTF_8.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
+        return runCatching { decoder.decode(java.nio.ByteBuffer.wrap(bytes)).toString() }.getOrNull()
+    }
+
+    private fun startsWith(bytes: ByteArray, vararg prefix: Int): Boolean {
+        if (bytes.size < prefix.size) return false
+        for (i in prefix.indices) {
+            if ((bytes[i].toInt() and 0xFF) != prefix[i]) return false
+        }
+        return true
+    }
+
+    /** 粗略判断一段文本是不是被按错误字符集解出来的：替换符或成片 Latin-1 字符。 */
+    private fun looksBroken(text: String): Boolean {
+        if (text.indexOf('\uFFFD') >= 0) return true
+        var suspicious = 0
+        for (ch in text) {
+            if (ch.code in 0x80..0xFF) suspicious++
+        }
+        return suspicious >= 4 && suspicious * 3 >= text.length
+    }
+
 
     /** 以画面中心为准裁一个正方形，去掉上下/左右多余区域。 */
     private fun centerSquare(gray: Gray, ratio: Float): Gray? {

@@ -176,6 +176,7 @@ fn generate_preview(app: &mut App, ui: &mut Ui) {
     ui.add_space(12.0);
 
     let has_qr = app.qr.is_some();
+    let mut fullscreen = false;
     ui.add_enabled_ui(has_qr, |ui| {
         if ui
             .add_sized(
@@ -222,6 +223,23 @@ fn generate_preview(app: &mut App, ui: &mut Ui) {
             }
         });
     });
+    ui.add_space(6.0);
+    ui.add_enabled_ui(has_qr, |ui| {
+        if ui
+            .add_sized(
+                [ui.available_width(), 36.0],
+                egui::Button::new(RichText::new("全屏展示").color(theme::TEXT))
+                    .fill(theme::SURFACE_HI)
+                    .stroke(egui::Stroke::new(1.0, theme::BORDER)),
+            )
+            .clicked()
+        {
+            fullscreen = true;
+        }
+    });
+    if fullscreen {
+        app.enter_fullscreen_qr(&ui.ctx().clone());
+    }
     ui.add_space(7.0);
     ui.label(
         RichText::new("提示：复制的是图片本身，不是文件路径。")

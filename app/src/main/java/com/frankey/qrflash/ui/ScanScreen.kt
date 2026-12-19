@@ -1,11 +1,14 @@
 package com.frankey.qrflash.ui
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.util.Size
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -106,10 +109,16 @@ fun ScanScreen(
     var importing by remember { mutableStateOf(false) }
     var importError by remember { mutableStateOf<String?>(null) }
 
-    // 系统返回键等同左上角「返回」，顺手关掉手电筒。
+    // 结果卡片打开时，系统返回键先关掉卡片回到实时扫描；没有结果时才退出扫描页。
     BackHandler {
-        torchOn = false
-        onClose()
+        if (result != null) {
+            result = null
+            importError = null
+            torchOn = false
+        } else {
+            torchOn = false
+            onClose()
+        }
     }
 
     val pickImage = rememberLauncherForActivityResult(
@@ -276,10 +285,10 @@ fun ScanScreen(
                     torchOn = false
                     onResult(text)
                 },
-                onContinue = {
-                    torchOn = false
-                    result = null
-                    importError = null
+                onCopy = {
+                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    clipboard.setPrimaryClip(ClipData.newPlainText("QrFlash", text))
+                    Toast.makeText(context, "已复制到剪贴板", Toast.LENGTH_SHORT).show()
                 },
             )
         }
@@ -336,7 +345,7 @@ private fun ScanFrameOverlay() {
 private fun ScanResultCard(
     text: String,
     onUse: () -> Unit,
-    onContinue: () -> Unit,
+    onCopy: () -> Unit,
 ) {
     Box(
         modifier = Modifier
@@ -379,8 +388,8 @@ private fun ScanResultCard(
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(12.dp),
                 ) { Text("用来生成二维码") }
-                TextButton(onClick = onContinue, modifier = Modifier.weight(1f)) {
-                    Text("继续扫描", color = Color(0xFFB9C0C8))
+                TextButton(onClick = onCopy, modifier = Modifier.weight(1f)) {
+                    Text("复制", color = Color(0xFFB9C0C8))
                 }
             }
         }

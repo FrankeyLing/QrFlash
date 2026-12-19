@@ -1,6 +1,7 @@
 package com.frankey.qrflash.ui
 
 import android.content.ClipboardManager
+import android.content.ClipData
 import android.content.Context
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -201,6 +202,15 @@ private fun EditorScreen(
             TextButton(onClick = {
                 viewModel.updateText("https://example.com")
             }) { Text("示例链接") }
+
+            TextButton(
+                onClick = {
+                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    clipboard.setPrimaryClip(ClipData.newPlainText("QrFlash", viewModel.text))
+                    Toast.makeText(context, "已复制到剪贴板", Toast.LENGTH_SHORT).show()
+                },
+                enabled = !viewModel.isEmpty,
+            ) { Text("复制") }
 
             Spacer(Modifier.weight(1f))
 
